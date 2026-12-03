@@ -270,7 +270,7 @@ class DBWrapper extends DBWrapperAsync {
   }
 
   /// try open a db by retrying for [maxAttempts] times in case it was locked.
-  static Future<T?> _tryOpenDB<T>(T? Function() openFn, {int maxAttempts = 20, File? reportDbFile}) async {
+  static Future<T?> _tryOpenDB<T>(T? Function() openFn, {int maxAttempts = 20, File? reportDbFile, void Function(SqliteException sqlException)? onFailed}) async {
     T? db;
     int attemptsCount = 0;
     while (db == null) {
@@ -281,7 +281,10 @@ class DBWrapper extends DBWrapperAsync {
         bool checkMessage(String containsText) => sqlException.message.contains(containsText) || (sqlException.explanation?.contains(containsText) == true);
         attemptsCount++;
         final isLocked = checkCode(261) || checkCode(5) || checkCode(6) || checkMessage('database is locked') || checkMessage('database table is locked');
-        if (!isLocked || attemptsCount > maxAttempts) break;
+        if (!isLocked || attemptsCount > maxAttempts) {
+          onFailed?.call(sqlException);
+          break;
+        }
         await Future.delayed(const Duration(milliseconds: 200));
         continue;
       }
@@ -1224,7 +1227,7 @@ class _DBIsolateManager with PortsProvider<Map> {
   }
 
   /// [awaitExit] waits until the isolate closed the db.
-  Future<void> dispose({bool beGentle = true, bool awaitExit = false}) async {
+  Future<void> dispose({bool beGentle = true, bool awaitExit = false, SqliteException? openError}) async {
     onDisposing?.call();
     // -- give a small chance for queued operations to finish before closing
     if (_hasPendingOperations && beGentle) {
@@ -1244,7 +1247,7 @@ class _DBIsolateManager with PortsProvider<Map> {
       final pendingCompleters = _completers.values.toList();
       _completers.clear();
 
-      final err = DatabaseDisposedEarlyException(fileInfo: fileInfo, config: config);
+      final err = DatabaseDisposedEarlyException(fileInfo: fileInfo, config: config, openError: openError);
       for (final c in pendingCompleters) {
         c.completeError(err);
       }
@@ -1285,6 +1288,7 @@ class _DBIsolateManager with PortsProvider<Map> {
     final recievePort = ReceivePort();
     sendPort.send(recievePort.sendPort);
 
+    SqliteException? openError;
     DBWrapperSync? db = await DBWrapper._tryOpenDB(
       () => DBWrapperSync.openFromInfo(
         fileInfo: fileInfo,
@@ -1292,12 +1296,14 @@ class _DBIsolateManager with PortsProvider<Map> {
         onClose: () => sendPort.send(PortsProviderMessages.disposed),
       ),
       reportDbFile: fileInfo.file,
+      onFailed: (sqlException) => openError = sqlException,
     );
 
     if (db == null) {
       recievePort.close();
       sendPort.send(PortsProviderMessages.prepared); // send prepared first to assign ports
-      sendPort.send(PortsProviderMessages.disposed);
+      final failureMessage = openError ?? PortsProviderMessages.disposed;
+      sendPort.send(failureMessage);
       return;
     }
 
@@ -1331,21 +1337,29 @@ class _DBIsolateManager with PortsProvider<Map> {
 
   @override
   void onResult(result) {
-    if (result == PortsProviderMessages.disposed) {
-      if (kDebugMode) debugPrint('PortsProvider.onResult: recieved internal auto dispose message. closing: `${fileInfo.file.path}`');
-      dispose();
+    if (result is List) {
+      final token = result[0] as int;
+      final completer = _completers.remove(token);
+      if (completer != null && completer.isCompleted == false) {
+        final exc = result[2];
+        if (exc != null) {
+          completer.completeError(exc);
+        } else {
+          completer.complete(result[1]);
+        }
+      }
       return;
     }
 
-    final token = result[0] as int;
-    final completer = _completers.remove(token);
-    if (completer != null && completer.isCompleted == false) {
-      final exc = result[2];
-      if (exc != null) {
-        completer.completeError(exc);
-      } else {
-        completer.complete(result[1]);
-      }
+    // -- the isolate already exited so pending calls can't finish
+    if (result is SqliteException) {
+      dispose(beGentle: false, openError: result);
+      return;
+    }
+
+    if (result == PortsProviderMessages.disposed) {
+      if (kDebugMode) debugPrint('PortsProvider.onResult: recieved internal auto dispose message. closing: `${fileInfo.file.path}`');
+      dispose();
     }
   }
 }

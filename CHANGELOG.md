@@ -1,3 +1,10 @@
+## 5.7.1
+
+### Fixes
+
+- an async db that fails to open now says why: `DatabaseDisposedEarlyException.openError` holds the sqlite error, and its message shows it too. before, every call only said "DB was closed before receiving result".
+- calls waiting on a db that failed to open now fail immediately instead of waiting up to 500ms.
+
 ## 5.7.0
 
 ### Features

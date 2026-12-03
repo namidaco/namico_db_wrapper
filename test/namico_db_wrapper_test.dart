@@ -115,6 +115,16 @@ void main() {
       expect(val2, isNotNull);
       expect(dbwrapperRef2.isOpen, isTrue);
     });
+
+    test('open error reaches the caller', () async {
+      const dbName = '_-not-a-db-_';
+      final dbFile = DbWrapperFileInfo(directory: dir, dbName: dbName).file;
+      dbFile.writeAsStringSync('not a database' * 100);
+      final dbwrapper = DBWrapper.open(dir, dbName);
+      final hasOpenError = isA<DatabaseDisposedEarlyException>().having((e) => e.openError, 'openError', isNotNull);
+      await expectLater(dbwrapper.get('_'), throwsA(hasOpenError));
+      await expectLater(dbwrapper.get('_'), throwsA(hasOpenError));
+    });
   });
   group('Custom DB tests', () {
     test('read/write', () async {
